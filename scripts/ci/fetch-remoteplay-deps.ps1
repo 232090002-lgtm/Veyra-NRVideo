@@ -106,9 +106,26 @@ $patches = @(
     '0004-chiaki-pad-proc-no.patch',
     '0005-chiaki-udp-receive-buffer.patch'
 )
+# The chiaki sources in the release asset use CRLF. GitHub's checkout may hand
+# the repository's patch files over as LF, and git apply matches context lines
+# byte for byte, so a mixed line ending makes every patch fail with
+# "patch does not apply". Normalise the patches to the tree's line endings
+# before using them.
+$patchDir = Join-Path $WorkRoot 'patches'
+if (Test-Path -LiteralPath $patchDir) { Remove-Item -LiteralPath $patchDir -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $patchDir | Out-Null
 foreach ($name in $patches) {
-    $patch = (Resolve-Path -LiteralPath (Join-Path $RepoRoot "scripts/remoteplay/patches/$name")).Path
-    if (-not (Test-Path -LiteralPath $patch)) { throw "Missing patch: $patch" }
+    $source = (Resolve-Path -LiteralPath (Join-Path $RepoRoot "scripts/remoteplay/patches/$name")).Path
+    if (-not (Test-Path -LiteralPath $source)) { throw "Missing patch: $source" }
+    $text = [IO.File]::ReadAllText($source)
+    $text = $text -replace "`r`n", "`n"
+    $text = $text -replace "`n", "`r`n"
+    $target = Join-Path $patchDir $name
+    [IO.File]::WriteAllText($target, $text)
+}
+
+foreach ($name in $patches) {
+    $patch = (Resolve-Path -LiteralPath (Join-Path $patchDir $name)).Path
     # Reverse-apply on the clean tree to recover the pristine source.
     Invoke-Checked 'git' @('apply', '--reverse', '--whitespace=nowarn', $patch) $clean
     Write-Host "Reverted $name on the clean tree"
