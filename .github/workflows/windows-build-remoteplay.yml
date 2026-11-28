@@ -55,6 +55,17 @@ jobs:
       contents: read
       id-token: write
       attestations: write
+    env:
+      # The staged chiaki tree is verified byte for byte against the official
+      # release manifest, so Python must not leave a single file of its own
+      # inside it.
+      # PYTHONDONTWRITEBYTECODE stops the interpreter from writing the
+      # __pycache__/*.pyc of every module it imports.
+      PYTHONDONTWRITEBYTECODE: '1'
+      # nanopb_generator.py otherwise writes its helper module
+      # generator/proto/nanopb_pb2.py next to the generator it runs from, and
+      # the generator it runs from lives inside the staged tree.
+      NANOPB_PB2_TEMP_DIR: 'C:\rp-pb-tmp'
     defaults:
       run:
         shell: pwsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -250,6 +261,10 @@ jobs:
           # into the interpreter CMake uses for the build.
           $python = (python -c "import sys; print(sys.executable)")
           Write-Host "python: $python"
+          # The generator keeps its helper module in a temporary directory, so
+          # it never writes into the staged chiaki tree.
+          New-Item -ItemType Directory -Force -Path $env:NANOPB_PB2_TEMP_DIR | Out-Null
+          Write-Host "nanopb helper directory: $env:NANOPB_PB2_TEMP_DIR"
           & $python -m pip install --disable-pip-version-check --no-warn-script-location "protobuf" "grpcio-tools"
           if ($LASTEXITCODE -ne 0) { throw 'pip install protobuf grpcio-tools failed' }
           & $python -c "import google.protobuf, grpc_tools; print('protobuf', google.protobuf.__version__)"
@@ -289,6 +304,29 @@ jobs:
           if (-not $worked) { throw 'the nanopb generator failed with both protoc variants' }
           if (-not (Test-Path -LiteralPath "$probe\takion.pb.c")) { throw 'the nanopb generator produced no takion.pb.c' }
           Write-Host 'nanopb generator verified: takion.pb.c and takion.pb.h were produced'
+
+      - name: Keep the staged chiaki tree pristine
+        run: |
+          # The nanopb generator is run from the staged tree, so anything it
+          # writes next to itself lands inside the tree that CMake verifies
+          # against the official release manifest. NANOPB_PB2_TEMP_DIR and
+          # PYTHONDONTWRITEBYTECODE stop that, and this step removes whatever
+          # still slipped in and proves the tree is byte exact again.
+          $stage = 'C:\rp-stage\chiaki-stage'
+          $generated = @(Get-ChildItem -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -eq '__pycache__' -or $_.Extension -in @('.pyc', '.pyo') -or $_.Name -eq 'nanopb_pb2.py' })
+          foreach ($item in $generated) {
+            Write-Host "removing generated artifact: $($item.FullName)"
+            Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Write-Host "removed $($generated.Count) generated artifacts from the staged tree"
+          # The provenance check CMake runs during Configure must pass.
+          python scripts/remoteplay/verify-chiaki-stage.py `
+            --stage C:\rp-stage\chiaki-stage `
+            --clean C:\rp-stage\chiaki-clean `
+            --manifest C:\rp-src\asset\source-manifest.json
+          if ($LASTEXITCODE -ne 0) { throw 'the staged chiaki tree does not match the official manifest' }
+
       - name: Check that the workflow really enables the Remote Play backend
         run: |
           python scripts/ci/check-remoteplay-workflow.py
