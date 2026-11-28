@@ -35,6 +35,9 @@ REQUIRED = {
     "fetch-remoteplay-deps.ps1": "the chiaki staging step must run",
     "Install the native libraries chiaki links against": "the native dependencies must be installed",
     "Download the official Remote Play source asset": "the chiaki source must be downloaded",
+    "PYTHONDONTWRITEBYTECODE": "Python must not write bytecode into the verified chiaki tree",
+    "NANOPB_PB2_TEMP_DIR": "the nanopb generator must not write into the verified chiaki tree",
+    "verify-chiaki-stage.py": "the staged tree must be re-verified after the nanopb generator ran",
 }
 
 
@@ -56,6 +59,15 @@ def main() -> int:
         for needle in ("-DVEYRA_ENABLE_REMOTEPLAY=ON", "-DVEYRA_RP_CHIAKI_SOURCE_DIR="):
             if needle not in block:
                 problems.append(f"  NOT IN THE CONFIGURE STEP: {needle}")
+
+    # The two environment guards have to cover the whole job, so that the
+    # build step runs the nanopb generator under the same rules as the probe
+    # that runs before it.
+    steps_at = text.find("steps:")
+    for guard in ("PYTHONDONTWRITEBYTECODE", "NANOPB_PB2_TEMP_DIR"):
+        guard_at = text.find(guard)
+        if guard_at < 0 or steps_at < 0 or guard_at > steps_at:
+            problems.append(f"  NOT A JOB LEVEL SETTING: {guard}")
 
     if problems:
         print(f"{WORKFLOW.name}: FAILED")
