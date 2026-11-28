@@ -187,11 +187,37 @@ jobs:
           Copy-Item -LiteralPath $pkgconf -Destination $alias -Force
           Write-Host "pkg-config alias: $alias"
           & $alias --version
-          $share = Join-Path $static 'share'
-          foreach ($pc in 'json-c', 'miniupnpc', 'libevent') {
-            $found = Get-ChildItem -Path $share -Recurse -Filter "$pc.pc" -ErrorAction SilentlyContinue
-            if (-not $found) { throw "no $pc.pc found under $share" }
-            Write-Host "  $pc.pc -> $($found[0].FullName)"
+          # The .pc files of the native libraries live under the triplet's
+          # lib/pkgconfig and share directories. pkg-config is pointed at both
+          # and then asked whether it can really see the three libraries chiaki
+          # needs. Asking pkg-config is the authoritative check: it knows where
+          # its own files are.
+          $candidates = @(
+            "$static/lib/pkgconfig",
+            "$static/share",
+            "$static/lib/pkgconfig;$static/share",
+            "$static/lib/pkgconfig`:$static/share"
+          )
+          $seen = $false
+          foreach ($candidate in $candidates) {
+            $env:PKG_CONFIG_PATH = $candidate
+            Write-Host "trying PKG_CONFIG_PATH=$candidate"
+            & $alias --exists json-c
+            if ($LASTEXITCODE -ne 0) { continue }
+            & $alias --exists miniupnpc
+            if ($LASTEXITCODE -ne 0) { continue }
+            & $alias --exists libevent
+            if ($LASTEXITCODE -ne 0) { continue }
+            Write-Host "pkg-config sees json-c, miniupnpc and libevent with this setting"
+            $seen = $true
+            break
+          }
+          if (-not $seen) {
+            Write-Host "pkg-config search paths:"
+            & $alias --variable pc_path pkg-config
+            Get-ChildItem -Path $static -Recurse -Filter '*.pc' -ErrorAction SilentlyContinue |
+              Select-Object -First 20 -ExpandProperty FullName | ForEach-Object { Write-Host "  $_" }
+            throw 'pkg-config cannot see json-c, miniupnpc and libevent'
           }
           $protoc = Join-Path $static 'tools\protobuf\protoc.exe'
           if (-not (Test-Path -LiteralPath $protoc)) {
@@ -200,7 +226,7 @@ jobs:
           }
           if (-not $protoc) { throw 'protoc.exe was not found in the vcpkg tree' }
           Write-Host "protoc: $protoc"
-          Set-Content -LiteralPath C:\rp-tools.txt -Value @($alias, $protoc) -Encoding utf8
+          Set-Content -LiteralPath C:\rp-tools.txt -Value @($alias, $protoc, $env:PKG_CONFIG_PATH) -Encoding utf8
 
       - name: Download the official Remote Play source asset
         run: |
@@ -228,7 +254,7 @@ jobs:
           $pkgConfig = $tools[0].Trim()
           $protoc = $tools[1].Trim()
           $env:PATH = "$(Split-Path -Parent $pkgConfig);$(Split-Path -Parent $protoc);$env:PATH"
-          $env:PKG_CONFIG_PATH = 'C:/v/installed/x64-windows-static/share'
+          $env:PKG_CONFIG_PATH = $tools[2].Trim()
           & $pkgConfig --exists json-c
           if ($LASTEXITCODE -ne 0) { throw "pkg-config cannot find json-c under $($env:PKG_CONFIG_PATH)" }
           & $pkgConfig --exists miniupnpc
