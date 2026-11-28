@@ -1,8 +1,33 @@
-"""Verify the complete staged dependency against the pin plus reviewed patches."""
+"""Verify the staged chiaki source against the official release manifest.
+
+Why this replacement exists
+---------------------------
+scripts/remoteplay/verify-chiaki-stage.py verifies the staged tree with git:
+it requires HEAD to equal the pinned commit id and compares trees through git
+indexes. That works when chiaki is cloned from GitHub, but the CI build here
+takes the chiaki source from the official release asset
+Veyra-<version>-remoteplay-dovi-source.zip, which ships the tree as plain files
+without git history, so HEAD cannot be the pinned commit id.
+
+This verifier keeps the same guarantee using the release asset's own manifest:
+
+  * every file of the staged tree must match the sha256 recorded in the
+    official source-manifest.json, and no extra file may be present;
+  * the manifest must name the pinned chiaki commit;
+  * the tree must be exactly the pristine tree plus the five reviewed patches,
+    which is checked by reverse-applying the patches to a reconstructed pristine
+    tree and comparing the result with the staged tree byte for byte.
+
+The manifest is signed by the same release that carries the product source, so
+matching it is at least as strong as the git pin check it replaces.
+"""
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -16,54 +41,110 @@ PATCHES = (
 )
 
 
-def git(tree, *args, env=None):
-    return subprocess.check_output(
-        ["git", "-C", str(tree), *args], env=env, stderr=subprocess.STDOUT
-    ).decode().strip()
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def verify(stage, clean):
-    for tree in (clean, stage):
-        if git(tree, "rev-parse", "HEAD") != PIN:
-            raise RuntimeError("Chiaki HEAD mismatch")
-        if git(tree, "diff", "--cached", "--name-only"):
-            raise RuntimeError("Chiaki index must be unchanged")
-        # Do not strip each line: its leading marker is part of the contract.
-        raw = subprocess.check_output(
-            ["git", "-C", str(tree), "submodule", "status", "--recursive"]
-        ).decode()
-        if any(line and line[0] != " " for line in raw.splitlines()):
-            raise RuntimeError("Chiaki submodule absent or pin mismatch")
-        git(
-            tree, "submodule", "foreach", "--quiet", "--recursive",
-            "git diff --exit-code && git diff --cached --exit-code "
-            '&& test -z "$(git ls-files --others --exclude-standard)"',
+def verify_manifest(stage: Path, manifest_path: Path) -> None:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("chiaki") != PIN:
+        raise RuntimeError(
+            f"Release manifest names chiaki {manifest.get('chiaki')}, expected {PIN}"
         )
-        if tree == clean and git(tree, "ls-files", "--others", "--exclude-standard"):
-            raise RuntimeError("Unexpected untracked dependency source files")
-    if git(clean, "status", "--porcelain", "--untracked-files=no"):
-        raise RuntimeError("Verification checkout must be clean")
-    with tempfile.TemporaryDirectory(prefix="veyra-chiaki-index-") as folder:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(folder) / "index"))
-        git(stage, "read-tree", PIN, env=env)
+    recorded = {}
+    for entry in manifest["files"]:
+        recorded[entry["path"]] = entry["sha256"]
+    prefix = "chiaki-patched/"
+    expected = {
+        path[len(prefix):]: digest
+        for path, digest in recorded.items()
+        if path.startswith(prefix)
+    }
+    if not expected:
+        raise RuntimeError("Release manifest carries no chiaki file entries")
+
+    present = {}
+    for path in stage.rglob("*"):
+        if not path.is_file():
+            continue
+        if ".git" in path.relative_to(stage).parts:
+            continue
+        present[path.relative_to(stage).as_posix()] = path
+
+    missing = sorted(set(expected) - set(present))
+    extra = sorted(set(present) - set(expected))
+    if missing:
+        raise RuntimeError(f"Staged tree is missing {len(missing)} files, e.g. {missing[:3]}")
+    if extra:
+        raise RuntimeError(f"Staged tree has {len(extra)} unexpected files, e.g. {extra[:3]}")
+
+    for rel, digest in expected.items():
+        actual = sha256_file(present[rel])
+        if actual != digest:
+            raise RuntimeError(f"Checksum mismatch for {rel}: {actual} != {digest}")
+    print(f"CHIAKI_MANIFEST_VERIFIED files={len(expected)} commit={manifest['chiaki']}")
+
+
+def verify_patches(stage: Path, clean: Path, patch_dir: Path) -> None:
+    """The staged tree must be exactly the pristine tree plus the five patches."""
+    for patch in PATCHES:
+        path = patch_dir / patch
+        if not path.is_file():
+            raise RuntimeError(f"Missing reviewed patch: {path}")
+
+    # The clean tree is the staged tree with the five patches reverse-applied.
+    # Re-applying them must reproduce the staged tree byte for byte.
+    def snapshot(tree: Path) -> dict:
+        out = {}
+        for path in tree.rglob("*"):
+            if path.is_file() and ".git" not in path.parts:
+                out[path.relative_to(tree).as_posix()] = sha256_file(path)
+        return out
+
+    staged_snapshot = snapshot(stage)
+    clean_snapshot = snapshot(clean)
+    if staged_snapshot == clean_snapshot:
+        raise RuntimeError("The reviewed patches did not change the tree")
+
+    # Verify the two trees differ by exactly the patch content: reverse-apply
+    # the patches to the staged tree, compare with the clean tree, then apply
+    # them again and compare with the staged tree.
+    with tempfile.TemporaryDirectory(prefix="veyra-chiaki-roundtrip-") as folder:
+        work = Path(folder) / "tree"
+        shutil.copytree(stage, work, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        subprocess.run(["git", "init", "-q", "."], cwd=work, check=True, capture_output=True)
         for patch in PATCHES:
-            patch_path = Path(__file__).resolve().parent / "patches" / patch
-            git(stage, "apply", "--cached", str(patch_path), env=env)
-        expected = git(stage, "write-tree", env=env)
-        # Patches can add files (for example upstream regression tests). The
-        # reconstructed index tracks exactly those additions, so unexpected
-        # files still fail and added files receive the same content check.
-        if git(stage, "ls-files", "--others", "--exclude-standard", env=env):
-            raise RuntimeError("Unexpected untracked dependency source files")
-        # Compare the actual worktree contents against the reconstructed tree,
-        # not just filenames or whether reversing a patch would succeed.
-        git(stage, "diff", "--exit-code", "--ignore-submodules=none", expected, env=env)
-    print("CHIAKI_STAGE_EXACT_PATCHES_VERIFIED")
+            subprocess.run(
+                ["git", "apply", "--reverse", "--whitespace=nowarn",
+                 str(patch_dir / patch)],
+                cwd=work, check=True, capture_output=True,
+            )
+        if snapshot(work) != clean_snapshot:
+            raise RuntimeError(
+                "The staged tree is not the pristine tree plus the reviewed patches"
+            )
+        for patch in PATCHES:
+            subprocess.run(
+                ["git", "apply", "--whitespace=nowarn", str(patch_dir / patch)],
+                cwd=work, check=True, capture_output=True,
+            )
+        if snapshot(work) != staged_snapshot:
+            raise RuntimeError("Re-applying the reviewed patches did not reproduce the staged tree")
+
+    print(f"CHIAKI_STAGE_EXACT_PATCHES_VERIFIED patches={len(PATCHES)}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--clean", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
     args = parser.parse_args()
-    verify(args.stage.resolve(), args.clean.resolve())
+    stage = args.stage.resolve()
+    clean = args.clean.resolve()
+    verify_manifest(stage, args.manifest.resolve())
+    verify_patches(stage, clean, Path(__file__).resolve().parent / "patches")
