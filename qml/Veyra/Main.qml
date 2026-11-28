@@ -840,10 +840,10 @@ Window {
         onActivated: root.toggleQuickPanel()
     }
     // 5 s steps (field request 2026-10-02).
-    Shortcut { sequence: "Left"; onActivated: veyra.seekBy(-5) }
-    Shortcut { sequence: "Right"; onActivated: veyra.seekBy(5) }
-    Shortcut { sequence: "Up"; enabled: !dialogs.captureGuideOpen; onActivated: veyra.volume = Math.min(veyra.maximumVolume, veyra.volume + 0.05) }
-    Shortcut { sequence: "Down"; enabled: !dialogs.captureGuideOpen; onActivated: veyra.volume = Math.max(0, veyra.volume - 0.05) }
+    Shortcut { sequence: "Ctrl+Left"; onActivated: veyra.seekBy(-5) }
+    Shortcut { sequence: "Ctrl+Right"; onActivated: veyra.seekBy(5) }
+    Shortcut { sequence: "Ctrl+Up"; enabled: !dialogs.captureGuideOpen; onActivated: veyra.volume = Math.min(veyra.maximumVolume, veyra.volume + 0.05) }
+    Shortcut { sequence: "Ctrl+Down"; enabled: !dialogs.captureGuideOpen; onActivated: veyra.volume = Math.max(0, veyra.volume - 0.05) }
     Shortcut { sequence: "Ctrl+O"; onActivated: veyra.openFileDialog() }
     Shortcut { sequence: "Ctrl+U"; onActivated: veyra.openNetworkDialog() }
     Shortcut { sequence: "Ctrl+E"; onActivated: root.page = "exp" }
@@ -854,7 +854,7 @@ Window {
     }
     // Subtitle keys, as in 1.4.4: B on/off, Z/X -/+50 ms (Shift: 1 s), T/Y cycle
     // the primary/secondary track.
-    Shortcut { sequence: "B"; onActivated: veyra.toggleSubtitles() }
+    Shortcut { sequence: "Ctrl+B"; onActivated: veyra.toggleSubtitles() }
     Shortcut { sequence: "Z"; onActivated: veyra.nudgeSubtitle(-50) }
     Shortcut { sequence: "Shift+Z"; onActivated: veyra.nudgeSubtitle(-1000) }
     Shortcut { sequence: "X"; onActivated: veyra.nudgeSubtitle(50) }
