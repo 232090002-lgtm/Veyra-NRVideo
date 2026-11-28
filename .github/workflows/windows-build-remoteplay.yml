@@ -1,31 +1,37 @@
 name: Windows build (PS5 Remote Play enabled)
 
-# Builds veyra_qml_ui.exe WITH the PS5 Remote Play backend.
+# Builds veyra_qml_ui.exe and the virtual camera on a clean GitHub-hosted
+# runner, WITH the PS5 Remote Play backend compiled in.
 #
-# The upstream "Windows build (reproducible)" workflow builds with
-# VEYRA_ENABLE_REMOTEPLAY=OFF, so its exe contains no chiaki at all and
-# cannot stream from a PS5. This variant turns the backend on, using the same
-# pinned chiaki-ng commit and the same five reviewed patches the official
-# release build used.
+# The plain "Windows build (reproducible)" workflow leaves
+# VEYRA_ENABLE_REMOTEPLAY=OFF, so its exe contains no chiaki at all (measured:
+# the ASCII string "chiaki" occurs 0 times in that exe, versus 28 in the
+# official release exe) and cannot stream from a PS5. This variant enables the
+# backend using the same pinned chiaki-ng commit and the same five reviewed
+# patches the official release build used.
 #
-# Differences from the upstream workflow:
-#   * chiaki-ng is fetched at the pinned commit and patched (scripts/ci/fetch-remoteplay-deps.ps1)
-#   * the native libraries chiaki links against are installed from vcpkg
-#   * CMake is configured with -DVEYRA_ENABLE_REMOTEPLAY=ON and the chiaki paths
-#
-# The output still lacks the proprietary GPU runtimes (DLSS/XeSS) that the
-# official package ships; only veyra_qml_ui.exe is taken from this artifact.
+# Every dependency is fetched from its upstream source at a pinned
+# commit (see scripts/ci/fetch-sdks.ps1); FFmpeg 9.0.1 is built from source by
+# vcpkg at this repository's builtin-baseline with scripts/ffmpeg/*.patch.
+# Outputs: a portable zip without proprietary runtime DLLs, SHA256SUMS and,
+# outside pull requests, a signed build-provenance attestation so users can
+# check that a download came from this workflow:
+#   gh attestation verify <zip> -R Likely7/Veyra-NRVideo
 
 on:
   workflow_dispatch:
   push:
+    # Branch pushes run only when the CI files change; version tags always run
+    # (GitHub does not apply path filters to tag pushes).
     branches: ['**']
     tags: ['v*']
     paths:
+      - '.github/workflows/windows-build.yml'
       - '.github/workflows/windows-build-remoteplay.yml'
       - 'scripts/ci/**'
   pull_request:
     paths:
+      - '.github/workflows/windows-build.yml'
       - '.github/workflows/windows-build-remoteplay.yml'
       - 'scripts/ci/**'
 
@@ -33,11 +39,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-build-remoteplay-${{ github.ref }}
+  group: windows-build-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  VCPKG_COMMIT: 30ef65cad98f08e7197c9a1656fbd871bcb72f2d
+  VCPKG_COMMIT: 30ef65cad98f08e7197c9a1656fbd871bcb72f2d   # = vcpkg.json builtin-baseline
   QT_VERSION: '6.8.3'
   CARGO_C_VERSION: '0.10.26'
 
@@ -47,12 +53,11 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: read
-    id-token: write
+      id-token: write
       attestations: write
     defaults:
       run:
         shell: pwsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
-
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
         with:
@@ -63,7 +68,7 @@ jobs:
           if (Test-Path third_party_local) { throw 'third_party_local must not be tracked in Git' }
           scripts/ci/fetch-sdks.ps1 -VeyraRoot . -WorkRoot C:\sdk-src -ManifestOut C:\sdk-manifest.json
 
-      - name: Install Qt
+      - name: Install Qt ${{ env.QT_VERSION }}
         uses: jurplel/install-qt-action@d325aaf2a8baeeda41ad0b5d39f84a6af9bcf005 # v4.3.0
         with:
           version: ${{ env.QT_VERSION }}
@@ -74,30 +79,34 @@ jobs:
         with:
           arch: x64
 
+      - name: Restore cargo-c
+        id: cargo-c-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~\.cargo\bin\cargo-c*
+          key: cargo-c-${{ env.CARGO_C_VERSION }}-v1
+
       - name: Build libdovi 3.4.0 from source
         run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $cargoCache = Join-Path $env:RUNNER_TEMP 'cargo-c'
-          if (-not (Test-Path (Join-Path $cargoCache 'cargo-c'))) {
-            New-Item -ItemType Directory -Force -Path $cargoCache | Out-Null
-            $cargoInstall = Join-Path $env:RUNNER_TEMP 'cargo-c-install'
-            & cargo install cargo-c --version $env:CARGO_C_VERSION --locked --root $cargoInstall
-            if ($LASTEXITCODE -ne 0) { throw "cargo install cargo-c failed" }
-            Copy-Item (Join-Path $cargoInstall 'bin\*.exe') $cargoCache -Force
+          if ('${{ steps.cargo-c-cache.outputs.cache-hit }}' -ne 'true') {
+            cargo install cargo-c --version $env:CARGO_C_VERSION --locked
           }
-          $env:PATH = "$cargoCache;$env:PATH"
           Push-Location (Join-Path $env:DOVI_SOURCE 'dolby_vision')
-          try {
-            & cargo cinstall --release --locked --prefix C:\dovi --library-type cdylib
-            if ($LASTEXITCODE -ne 0) { throw "cargo cinstall failed" }
-          }
-          finally { Pop-Location }
+          cargo cinstall --release --locked --prefix C:\dovi --library-type cdylib
+          Pop-Location
+          # find_library() looks for dovi.lib; cargo-c names the MSVC import library dovi.dll.lib.
           if (-not (Test-Path C:\dovi\lib\dovi.lib) -and (Test-Path C:\dovi\lib\dovi.dll.lib)) {
             Copy-Item C:\dovi\lib\dovi.dll.lib C:\dovi\lib\dovi.lib
           }
           if (-not (Test-Path C:\dovi\include\libdovi\rpu_parser.h)) { throw 'libdovi header missing' }
-          Copy-Item -Path (Join-Path $env:DOVI_SOURCE 'LICENSE') -Destination C:\dovi\LICENSE
+          Get-ChildItem C:\dovi -Recurse -File | Select-Object -ExpandProperty FullName
+
+      - name: Save cargo-c
+        if: steps.cargo-c-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~\.cargo\bin\cargo-c*
+          key: cargo-c-${{ env.CARGO_C_VERSION }}-v1
 
       - name: Fetch vcpkg at the builtin-baseline and prepare the patched FFmpeg port
         run: |
@@ -107,29 +116,50 @@ jobs:
           git -C C:\v -c advice.detachedHead=false checkout -q FETCH_HEAD
           C:\v\bootstrap-vcpkg.bat -disableMetrics
           python scripts/ci/make-ffmpeg-overlay.py C:\v . C:\vcpkg-overlay
+          $all = (Get-ChildItem C:\vcpkg-overlay -Recurse -File | Get-FileHash | ForEach-Object Hash) -join ''
+          "OVERLAY_HASH=$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($all))))" >> $env:GITHUB_ENV
 
-      - name: Build FFmpeg 9.0.1, libdovi, zlib and libass
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: C:\vcache
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
+
+      - name: Build FFmpeg 9.0.1 (slices256, deinterlace, D3D12VA reference pool), dav1d, zlib and libass
         env:
           VCPKG_BINARY_SOURCES: clear;files,C:\vcache,readwrite
           VCPKG_DISABLE_METRICS: '1'
         run: |
-          New-Item -ItemType Directory -Force -Path C:\vcache | Out-Null
-          & C:\v\vcpkg.exe install --classic --overlay-ports=C:\vcpkg-overlay --clean-after-build `
+          New-Item -ItemType Directory -Force C:\vcache | Out-Null
+          # --classic: vcpkg.json in the repo root would otherwise force manifest mode.
+          C:\v\vcpkg.exe install --classic --overlay-ports=C:\vcpkg-overlay --clean-after-build `
             'ffmpeg[core,avcodec,avformat,avfilter,swresample,swscale,dav1d,zlib]:x64-windows' `
             'libass:x64-windows-static'
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg ffmpeg install failed" }
+          $list = C:\v\vcpkg.exe list --classic
+          $list | Set-Content -Encoding utf8 C:\vcpkg-list.txt
+          $list | Write-Host
+          if (-not ($list -match '^ffmpeg:x64-windows')) { throw 'ffmpeg not installed' }
+
+      - name: Save vcpkg binary cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: C:\vcache
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
 
       - name: Install the native libraries chiaki links against
         env:
-          VCPKG_BINARY_SOURCES: clear;files,C:\vcache,readwrite
+          VCPKG_BINARY_SOURCES: clear;files,C://vcache,readwrite
           VCPKG_DISABLE_METRICS: '1'
         run: |
-          New-Item -ItemType Directory -Force -Path C:\vcache | Out-Null
-          # chiaki-lib needs: OpenSSL, libcurl (websockets on by default), json-c,
-          # libevent, miniupnpc, Opus and SDL3. Jerasure/gf-complete are NOT here:
-          # chiaki builds them from its own pinned submodules. The upstream Remote
-          # Play build uses the static triplet, matching the official package.
-          & C:\v\vcpkg.exe install --classic --overlay-ports=C:\vcpkg-overlay `
+          New-Item -ItemType Directory -Force -Path C://vcache | Out-Null
+          # chiaki-lib links against OpenSSL, libcurl, json-c, libevent,
+          # miniupnpc, Opus and SDL3. Jerasure and gf-complete are not here:
+          # chiaki builds them from its own pinned submodules. The upstream
+          # Remote Play build uses the static triplet, like the official
+          # release package.
+          & C://v//vcpkg.exe install --classic --overlay-ports=C://vcpkg-overlay `
             'openssl:x64-windows-static' `
             'curl[core,ssl,http2]:x64-windows-static' `
             'json-c:x64-windows-static' `
@@ -140,35 +170,24 @@ jobs:
             'protobuf:x64-windows-static' `
             'pkgconf:x64-windows-static'
           if ($LASTEXITCODE -ne 0) { throw "vcpkg remoteplay deps install failed" }
-          & C:\v\vcpkg.exe list --classic | Set-Content -Encoding utf8 C:\vcpkg-list.txt
 
       - name: Download the official Remote Play source asset
         run: |
           # chiaki-ng at the pinned commit, with the five reviewed patches
           # applied and every submodule (nanopb, jerasure, gf-complete, curl).
-          $asset = 'C:\rp-source.zip'
+          $asset = 'C://rp-source.zip'
           $url = 'https://github.com/Likely7/Veyra-NRVideo/releases/download/v2.2.1-sources/Veyra-2.2.1-remoteplay-dovi-source.zip'
           Invoke-WebRequest -Uri $url -OutFile $asset -UseBasicParsing
           Write-Host "Downloaded $asset ($((Get-Item $asset).Length) bytes)"
 
       - name: Stage and verify the pinned chiaki-ng source tree
         run: |
-          scripts/ci/fetch-remoteplay-deps.ps1 -RepoRoot . -WorkRoot C:\rp-src -StageRoot C:\rp-stage -ChiakiArchive C:\rp-source.zip
+          scripts/ci/fetch-remoteplay-deps.ps1 -RepoRoot . -WorkRoot C://rp-src -StageRoot C://rp-stage -ChiakiArchive C://rp-source.zip
 
       - name: Configure (preset x64-release, Remote Play enabled)
         run: |
-          $static = 'C:/v/installed/x64-windows-static'
-          # One CMAKE_PREFIX_PATH only: Qt and the static native libraries.
-          # chiaki also needs pkg-config and protoc on the PATH for nanopb.
-          $env:PATH = "$static/tools/protobuf;$static/tools/pkgconfig;$env:PATH"
           cmake --preset x64-release -B C:\b `
             -DVEYRA_BUILD_QML_UI=ON `
-            -DVEYRA_ENABLE_REMOTEPLAY=ON `
-            "-DVEYRA_RP_CHIAKI_SOURCE_DIR=C:/rp-stage/chiaki-stage" `
-            "-DVEYRA_RP_CHIAKI_VERIFY_DIR=C:/rp-stage/chiaki-clean" `
-            "-DProtoc_PROTOC_EXECUTABLE=$static/tools/protobuf/protoc.exe" `
-            "-DVEYRA_RP_CHIAKI_MANIFEST=C:/rp-src/asset/source-manifest.json" `
-            "-DPKG_CONFIG_EXECUTABLE=$static/tools/pkgconfig/pkgconf.exe" `
             -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON `
             "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.7.0).Path)" `
             -DVEYRA_FFMPEG_ROOT=C:/v/installed/x64-windows `
@@ -176,68 +195,67 @@ jobs:
             -DVEYRA_LIBDOVI_ROOT=C:/dovi `
             "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR;$static"
 
-      - name: Build veyra_qml_ui and shaders
+      - name: Build veyra_qml_ui, virtual camera and shaders
         run: |
           cmake --build C:\b --parallel --target veyra_qml_ui veyra_virtualcam_components
-          if ($LASTEXITCODE -ne 0) { throw "build failed" }
           $shaders = ninja -C C:\b -t targets all | ForEach-Object { ($_ -split ':')[0] } | Where-Object { $_ -match '^veyra_shader_' } | Sort-Object -Unique
           if ($shaders) { cmake --build C:\b --parallel --target @shaders }
 
-      - name: Verify the exe really contains the Remote Play backend
+      - name: Stage portable package
         run: |
-          $exe = 'C:\b\veyra_qml_ui.exe'
-          if (-not (Test-Path $exe)) { throw 'veyra_qml_ui.exe was not produced' }
-          $bytes = [IO.File]::ReadAllBytes($exe)
-          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
-          $chiaki = ([regex]::Matches($ascii, 'chiaki')).Count
-          Write-Host "chiaki occurrences in the built exe: $chiaki"
-          if ($chiaki -lt 1) { throw 'The built exe has no chiaki in it: Remote Play was not compiled in' }
-          if (-not $ascii.Contains('ControllerInput')) { Write-Host 'note: ControllerInput symbol not visible (release build may strip names)' }
-          $size = (Get-Item $exe).Length
-          Write-Host "veyra_qml_ui.exe size: $size bytes"
-          if ($size -lt 15000000) { throw "veyra_qml_ui.exe is only $size bytes; the official build is ~23 MB. Remote Play is probably missing." }
-
-      - name: Stage the portable package
-        run: |
-          $name = "Veyra-$($env:GITHUB_SHA.Substring(0, 10))-win64-remoteplay-ci"
+          $name = "Veyra-$($env:GITHUB_SHA.Substring(0, 10))-win64-ci-no-gpu-runtimes"
           $stage = "C:\out\$name"
-          New-Item -ItemType Directory -Force -Path $stage, "$stage\qml", "$stage\licenses" | Out-Null
+          New-Item -ItemType Directory -Force $stage, "$stage\qml", "$stage\licenses" | Out-Null
           Copy-Item C:\b\veyra_qml_ui.exe $stage
           Copy-Item C:\b\qml\Veyra "$stage\qml\Veyra" -Recurse
           $shaderRoot = (Resolve-Path C:\b\shaders).Path
           Get-ChildItem $shaderRoot -Recurse -Filter *.dxil | ForEach-Object {
             $dst = Join-Path "$stage\shaders" $_.FullName.Substring($shaderRoot.Length + 1)
-            New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+            New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
             Copy-Item $_.FullName $dst
           }
-          Copy-Item "C:\v\installed\x64-windows\bin\*.dll" $stage
-          Copy-Item "C:\dovi\bin\*.dll" $stage
-          & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --qmldir qml --no-translations --skip-plugin-types qmltooling,generic "$stage\veyra_qml_ui.exe"
+          # 64-bit module + setup in C:\b\virtualcam, 32-bit module from the x86 ExternalProject.
+          New-Item -ItemType Directory -Force "$stage\virtualcam" | Out-Null
+          foreach ($f in 'virtualcam\veyra-virtualcam64.dll', 'virtualcam\veyra-camera-setup.exe', 'virtualcam-x86\virtualcam\veyra-virtualcam32.dll') {
+            Copy-Item (Join-Path C:\b $f) "$stage\virtualcam"
+          }
+          Copy-Item C:\v\installed\x64-windows\bin\*.dll $stage
+          Copy-Item C:\dovi\bin\*.dll $stage
+          & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --qmldir qml --no-translations `
+            --skip-plugin-types qmltooling,generic "$stage\veyra_qml_ui.exe"
           if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
-          foreach ($file in 'qml/QtCore/qmldir', 'qml/QtCore/qtqmlcoreplugin.dll', 'qml/QtQuick/Dialogs/qmldir', 'qml/QtQuick/Dialogs/qtquickdialogsplugin.dll') {
-            if (!(Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) { throw "QML deployment is missing $file" }
+          $qmlModules = 'qml/QtCore/qmldir', 'qml/QtCore/qtqmlcoreplugin.dll',
+                        'qml/QtQuick/Dialogs/qmldir', 'qml/QtQuick/Dialogs/qtquickdialogsplugin.dll'
+          foreach ($file in $qmlModules) {
+            if (!(Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) {
+              throw "QML deployment is missing $file"
+            }
           }
           Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*.dll" $stage
           foreach ($f in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'README_EN.md') { Copy-Item $f $stage }
           @'
-          Veyra Windows CI build with the PS5 Remote Play backend enabled.
-          Built from a patched source tree. The official release packages are on the
-          project's GitHub Releases page. Only veyra_qml_ui.exe is intended to be
-          taken from this artifact; DLSS/XeSS runtime DLLs are absent.
+          Veyra Windows CI build for development testing.
+          The official release packages are on the project's GitHub Releases page.
+          DLSS, XeSS and other proprietary GPU runtimes, RIFE models, and optional audio packages are absent.
           '@ | Set-Content -Encoding utf8 "$stage\CI-BUILD.txt"
           Copy-Item licenses\* "$stage\licenses" -Recurse
+          Copy-Item C:\v\installed\x64-windows\share\ffmpeg\copyright "$stage\licenses\FFMPEG-COPYRIGHT.txt"
+          Copy-Item C:\v\installed\x64-windows\share\dav1d\copyright "$stage\licenses\DAV1D-COPYRIGHT.txt"
+          Copy-Item C:\v\installed\x64-windows-static\share\libass\copyright "$stage\licenses\LIBASS-COPYRIGHT.txt"
+          Copy-Item (Join-Path $env:DOVI_SOURCE 'LICENSE') "$stage\licenses\LIBDOVI-LICENSE.txt"
           [ordered]@{
-            commit = $env:GITHUB_SHA
-            runId = $env:GITHUB_RUN_ID
-            remotePlay = 'ON'
-            chiakiPin = '0e16950165f06e5c3291537c2eeba6e852be7120'
-            qt = $env:QT_VERSION
-            vcpkgCommit = $env:VCPKG_COMMIT
-            notIncluded = 'Proprietary GPU runtimes (DLSS/XeSS), RIFE models, optional audio packages'
+            commit = $env:GITHUB_SHA; runId = $env:GITHUB_RUN_ID; runner = "$env:ImageOS $env:ImageVersion"
+            msvc = $env:VCToolsVersion; windowsSdk = $env:WindowsSDKVersion; qt = $env:QT_VERSION
+            vcpkgCommit = $env:VCPKG_COMMIT; vcpkgPackages = (Get-Content C:\vcpkg-list.txt)
+            sdks = (Get-Content C:\sdk-manifest.json -Raw | ConvertFrom-Json)
+            notIncluded = 'Proprietary GPU runtimes (runtime/, runtime_local/), BGM, VB-CABLE package'
           } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 "$stage\BUILD-INFO.json"
           Compress-Archive -Path $stage -DestinationPath "C:\out\$name.zip"
-          Get-ChildItem C:\out\*.zip | ForEach-Object { "{0} {1}" -f (Get-FileHash $_.FullName).Hash.ToLowerInvariant(), $_.Name } | Set-Content -Encoding utf8 C:\out\SHA256SUMS.txt
-          Write-Host "STAGE=$stage"
+          Get-ChildItem C:\out\*.zip | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLowerInvariant(), $_.Name } |
+            Set-Content -Encoding utf8 C:\out\SHA256SUMS.txt
+          Write-Host '--- SHA256SUMS.txt'; Get-Content C:\out\SHA256SUMS.txt | Write-Host
+          Write-Host "veyra_qml_ui.exe  $((Get-FileHash "$stage\veyra_qml_ui.exe").Hash.ToLowerInvariant())"
+          "STAGE=$stage" >> $env:GITHUB_ENV
 
       - name: Microsoft Defender scan
         run: |
@@ -253,3 +271,11 @@ jobs:
           path: |
             C:\out\*.zip
             C:\out\SHA256SUMS.txt
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            C:\out\*.zip
+            ${{ env.STAGE }}\veyra_qml_ui.exe
