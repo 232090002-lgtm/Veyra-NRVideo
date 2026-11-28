@@ -49,6 +49,20 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def is_bytecode_cache(rel: str) -> bool:
+    """True for Python bytecode caches, which are build noise and not source.
+
+    Running the nanopb generator from inside the staged tree makes Python
+    write __pycache__/*.pyc next to the modules it imports. The workflow
+    stops that from happening (PYTHONDONTWRITEBYTECODE) and removes whatever
+    is left, but a cache file must never be the reason a build fails, so it is
+    ignored here instead of being reported as an unexpected source file.
+    """
+    if "__pycache__" in rel.split("/"):
+        return True
+    return rel.endswith(".pyc") or rel.endswith(".pyo")
+
+
 def verify_manifest(stage: Path, manifest_path: Path) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("chiaki") != PIN:
@@ -68,19 +82,26 @@ def verify_manifest(stage: Path, manifest_path: Path) -> None:
         raise RuntimeError("Release manifest carries no chiaki file entries")
 
     present = {}
+    ignored = []
     for path in stage.rglob("*"):
         if not path.is_file():
             continue
+        rel = path.relative_to(stage).as_posix()
         if ".git" in path.relative_to(stage).parts:
             continue
-        present[path.relative_to(stage).as_posix()] = path
+        if is_bytecode_cache(rel):
+            ignored.append(rel)
+            continue
+        present[rel] = path
 
     missing = sorted(set(expected) - set(present))
     extra = sorted(set(present) - set(expected))
     if missing:
         raise RuntimeError(f"Staged tree is missing {len(missing)} files, e.g. {missing[:3]}")
     if extra:
-        raise RuntimeError(f"Staged tree has {len(extra)} unexpected files, e.g. {extra[:3]}")
+        raise RuntimeError(f"Staged tree has {len(extra)} unexpected files, e.g. {extra[:10]}")
+    if ignored:
+        print(f"CHIAKI_MANIFEST_IGNORED_BYTECODE files={len(ignored)} e.g. {ignored[:3]}")
 
     for rel, digest in expected.items():
         actual = sha256_file(present[rel])
@@ -120,8 +141,12 @@ def verify_patches(stage: Path, clean: Path, patch_dir: Path) -> None:
     def snapshot(tree: Path) -> dict:
         out = {}
         for path in tree.rglob("*"):
-            if path.is_file() and ".git" not in path.parts:
-                out[path.relative_to(tree).as_posix()] = sha256_file(path)
+            if not path.is_file() or ".git" in path.parts:
+                continue
+            rel = path.relative_to(tree).as_posix()
+            if is_bytecode_cache(rel):
+                continue
+            out[rel] = sha256_file(path)
         return out
 
     staged_snapshot = snapshot(stage)
