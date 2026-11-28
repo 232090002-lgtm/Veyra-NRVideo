@@ -167,6 +167,7 @@ jobs:
             "-DVEYRA_RP_CHIAKI_SOURCE_DIR=C:/rp-stage/chiaki-stage" `
             "-DVEYRA_RP_CHIAKI_VERIFY_DIR=C:/rp-stage/chiaki-clean" `
             "-DProtoc_PROTOC_EXECUTABLE=$static/tools/protobuf/protoc.exe" `
+            "-DVEYRA_RP_CHIAKI_MANIFEST=C:/rp-src/asset/source-manifest.json" `
             "-DPKG_CONFIG_EXECUTABLE=$static/tools/pkgconfig/pkgconf.exe" `
             -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON `
             "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.7.0).Path)" `
