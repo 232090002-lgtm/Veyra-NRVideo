@@ -171,6 +171,37 @@ jobs:
             'pkgconf:x64-windows-static'
           if ($LASTEXITCODE -ne 0) { throw "vcpkg remoteplay deps install failed" }
 
+      - name: Prepare pkg-config and protoc for chiaki
+        run: |
+          # chiaki looks for an executable called pkg-config. The vcpkg pkgconf
+          # port installs pkgconf.exe under tools/pkgconf, so the real path is
+          # located here instead of being guessed, and a pkg-config.exe copy is
+          # placed next to it. The .pc files of the native libraries live in the
+          # triplet's share directory, so pkg-config is pointed at them too.
+          $static = 'C:\v\installed\x64-windows-static'
+          $pkgconf = Get-ChildItem -Path $static -Recurse -Filter 'pkgconf.exe' -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $pkgconf) { throw 'pkgconf.exe was not found in the vcpkg tree' }
+          Write-Host "pkgconf: $pkgconf"
+          $alias = Join-Path (Split-Path -Parent $pkgconf) 'pkg-config.exe'
+          Copy-Item -LiteralPath $pkgconf -Destination $alias -Force
+          Write-Host "pkg-config alias: $alias"
+          & $alias --version
+          $share = Join-Path $static 'share'
+          foreach ($pc in 'json-c', 'miniupnpc', 'libevent') {
+            $found = Get-ChildItem -Path $share -Recurse -Filter "$pc.pc" -ErrorAction SilentlyContinue
+            if (-not $found) { throw "no $pc.pc found under $share" }
+            Write-Host "  $pc.pc -> $($found[0].FullName)"
+          }
+          $protoc = Join-Path $static 'tools\protobuf\protoc.exe'
+          if (-not (Test-Path -LiteralPath $protoc)) {
+            $protoc = (Get-ChildItem -Path $static -Recurse -Filter 'protoc.exe' -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName)
+          }
+          if (-not $protoc) { throw 'protoc.exe was not found in the vcpkg tree' }
+          Write-Host "protoc: $protoc"
+          Set-Content -LiteralPath C:\rp-tools.txt -Value @($alias, $protoc) -Encoding utf8
+
       - name: Download the official Remote Play source asset
         run: |
           # chiaki-ng at the pinned commit, with the five reviewed patches
@@ -187,20 +218,30 @@ jobs:
       - name: Check that the workflow really enables the Remote Play backend
         run: |
           python scripts/ci/check-remoteplay-workflow.py
+          pwsh -NoProfile -File scripts/ci/check-remoteplay-workflow.ps1
 
       - name: Configure (preset x64-release, Remote Play enabled)
         run: |
           $static = 'C:/v/installed/x64-windows-static'
-          # chiaki needs pkg-config and protoc on the PATH for nanopb.
-          $env:PATH = "$static/tools/protobuf;$static/tools/pkgconfig;$env:PATH"
+          # The real pkg-config and protoc paths were located in the previous step.
+          $tools = Get-Content -LiteralPath C:\rp-tools.txt -Encoding utf8
+          $pkgConfig = $tools[0].Trim()
+          $protoc = $tools[1].Trim()
+          $env:PATH = "$(Split-Path -Parent $pkgConfig);$(Split-Path -Parent $protoc);$env:PATH"
+          $env:PKG_CONFIG_PATH = 'C:/v/installed/x64-windows-static/share'
+          & $pkgConfig --exists json-c
+          if ($LASTEXITCODE -ne 0) { throw "pkg-config cannot find json-c under $($env:PKG_CONFIG_PATH)" }
+          & $pkgConfig --exists miniupnpc
+          if ($LASTEXITCODE -ne 0) { throw 'pkg-config cannot find miniupnpc' }
+          Write-Host 'pkg-config sees json-c and miniupnpc'
           cmake --preset x64-release -B C:\b `
             -DVEYRA_BUILD_QML_UI=ON `
             -DVEYRA_ENABLE_REMOTEPLAY=ON `
             "-DVEYRA_RP_CHIAKI_SOURCE_DIR=C:/rp-stage/chiaki-stage" `
             "-DVEYRA_RP_CHIAKI_VERIFY_DIR=C:/rp-stage/chiaki-clean" `
             "-DVEYRA_RP_CHIAKI_MANIFEST=C:/rp-src/asset/source-manifest.json" `
-            "-DProtoc_PROTOC_EXECUTABLE=$static/tools/protobuf/protoc.exe" `
-            "-DPKG_CONFIG_EXECUTABLE=$static/tools/pkgconfig/pkgconf.exe" `
+            "-DProtoc_PROTOC_EXECUTABLE=$protoc" `
+            "-DPKG_CONFIG_EXECUTABLE=$pkgConfig" `
             -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON `
             "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.7.0).Path)" `
             -DVEYRA_FFMPEG_ROOT=C:/v/installed/x64-windows `
