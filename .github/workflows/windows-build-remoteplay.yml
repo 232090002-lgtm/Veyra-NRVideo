@@ -150,16 +150,16 @@ jobs:
 
       - name: Install the native libraries chiaki links against
         env:
-          VCPKG_BINARY_SOURCES: clear;files,C://vcache,readwrite
+          VCPKG_BINARY_SOURCES: clear;files,C:/vcache,readwrite
           VCPKG_DISABLE_METRICS: '1'
         run: |
-          New-Item -ItemType Directory -Force -Path C://vcache | Out-Null
+          New-Item -ItemType Directory -Force -Path C:/vcache | Out-Null
           # chiaki-lib links against OpenSSL, libcurl, json-c, libevent,
           # miniupnpc, Opus and SDL3. Jerasure and gf-complete are not here:
           # chiaki builds them from its own pinned submodules. The upstream
           # Remote Play build uses the static triplet, like the official
           # release package.
-          & C://v//vcpkg.exe install --classic --overlay-ports=C://vcpkg-overlay `
+          & C:/v//vcpkg.exe install --classic --overlay-ports=C:/vcpkg-overlay `
             'openssl:x64-windows-static' `
             'curl[core,ssl,http2]:x64-windows-static' `
             'json-c:x64-windows-static' `
@@ -175,19 +175,32 @@ jobs:
         run: |
           # chiaki-ng at the pinned commit, with the five reviewed patches
           # applied and every submodule (nanopb, jerasure, gf-complete, curl).
-          $asset = 'C://rp-source.zip'
+          $asset = 'C:/rp-source.zip'
           $url = 'https://github.com/Likely7/Veyra-NRVideo/releases/download/v2.2.1-sources/Veyra-2.2.1-remoteplay-dovi-source.zip'
           Invoke-WebRequest -Uri $url -OutFile $asset -UseBasicParsing
           Write-Host "Downloaded $asset ($((Get-Item $asset).Length) bytes)"
 
       - name: Stage and verify the pinned chiaki-ng source tree
         run: |
-          scripts/ci/fetch-remoteplay-deps.ps1 -RepoRoot . -WorkRoot C://rp-src -StageRoot C://rp-stage -ChiakiArchive C://rp-source.zip
+          scripts/ci/fetch-remoteplay-deps.ps1 -RepoRoot . -WorkRoot C:\rp-src -StageRoot C:\rp-stage -ChiakiArchive C:\rp-source.zip
+
+      - name: Check that the workflow really enables the Remote Play backend
+        run: |
+          python scripts/ci/check-remoteplay-workflow.py
 
       - name: Configure (preset x64-release, Remote Play enabled)
         run: |
+          $static = 'C:/v/installed/x64-windows-static'
+          # chiaki needs pkg-config and protoc on the PATH for nanopb.
+          $env:PATH = "$static/tools/protobuf;$static/tools/pkgconfig;$env:PATH"
           cmake --preset x64-release -B C:\b `
             -DVEYRA_BUILD_QML_UI=ON `
+            -DVEYRA_ENABLE_REMOTEPLAY=ON `
+            "-DVEYRA_RP_CHIAKI_SOURCE_DIR=C:/rp-stage/chiaki-stage" `
+            "-DVEYRA_RP_CHIAKI_VERIFY_DIR=C:/rp-stage/chiaki-clean" `
+            "-DVEYRA_RP_CHIAKI_MANIFEST=C:/rp-src/asset/source-manifest.json" `
+            "-DProtoc_PROTOC_EXECUTABLE=$static/tools/protobuf/protoc.exe" `
+            "-DPKG_CONFIG_EXECUTABLE=$static/tools/pkgconfig/pkgconf.exe" `
             -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON `
             "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.7.0).Path)" `
             -DVEYRA_FFMPEG_ROOT=C:/v/installed/x64-windows `
@@ -200,6 +213,23 @@ jobs:
           cmake --build C:\b --parallel --target veyra_qml_ui veyra_virtualcam_components
           $shaders = ninja -C C:\b -t targets all | ForEach-Object { ($_ -split ':')[0] } | Where-Object { $_ -match '^veyra_shader_' } | Sort-Object -Unique
           if ($shaders) { cmake --build C:\b --parallel --target @shaders }
+
+      - name: Verify the built exe contains the Remote Play backend
+        run: |
+          $exe = 'C:\b\veyra_qml_ui.exe'
+          if (-not (Test-Path $exe)) { throw 'veyra_qml_ui.exe was not produced' }
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          $chiaki = ([regex]::Matches($ascii, 'chiaki')).Count
+          $size = (Get-Item $exe).Length
+          Write-Host "veyra_qml_ui.exe: $size bytes, chiaki occurrences: $chiaki"
+          if ($chiaki -lt 1) {
+            throw 'The built exe has no chiaki in it: the Remote Play backend was not compiled in.'
+          }
+          if ($size -lt 15000000) {
+            throw "veyra_qml_ui.exe is only $size bytes; the official build is about 23 MB. The Remote Play backend is probably missing."
+          }
+          Write-Host 'Remote Play backend verified in the built exe.'
 
       - name: Stage portable package
         run: |
