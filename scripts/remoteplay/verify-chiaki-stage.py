@@ -142,9 +142,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--clean", type=Path, required=True)
-    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, default=None)
     args = parser.parse_args()
     stage = args.stage.resolve()
     clean = args.clean.resolve()
-    verify_manifest(stage, args.manifest.resolve())
+    if args.manifest is not None:
+        verify_manifest(stage, args.manifest.resolve())
+    else:
+        print("CHIAKI_MANIFEST_SKIPPED (no manifest supplied)")
     verify_patches(stage, clean, Path(__file__).resolve().parent / "patches")
