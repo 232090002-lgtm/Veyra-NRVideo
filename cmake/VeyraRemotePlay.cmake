@@ -18,9 +18,17 @@ if(NOT EXISTS "${VEYRA_RP_CHIAKI_SOURCE_DIR}/lib/include/chiaki/session.h")
     message(FATAL_ERROR "VEYRA_RP_BUILD_NATIVE needs the pinned chiaki-ng source tree")
 endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+# The manifest of the official Remote Play source asset is optional: when it
+# is present every staged file is checked against its sha256 and the manifest
+# must name the pinned chiaki commit.
+set(VEYRA_RP_CHIAKI_MANIFEST "" CACHE FILEPATH "Official Remote Play source manifest used to verify the staged chiaki tree")
+set(CHIAKI_VERIFY_ARGS --stage "${VEYRA_RP_CHIAKI_SOURCE_DIR}" --clean "${VEYRA_RP_CHIAKI_VERIFY_DIR}")
+if(VEYRA_RP_CHIAKI_MANIFEST AND EXISTS "${VEYRA_RP_CHIAKI_MANIFEST}")
+    list(APPEND CHIAKI_VERIFY_ARGS --manifest "${VEYRA_RP_CHIAKI_MANIFEST}")
+endif()
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${VEYRA_ROOT}/scripts/remoteplay/verify-chiaki-stage.py"
-        --stage "${VEYRA_RP_CHIAKI_SOURCE_DIR}" --clean "${VEYRA_RP_CHIAKI_VERIFY_DIR}"
+        ${CHIAKI_VERIFY_ARGS}
     RESULT_VARIABLE CHIAKI_VERIFY_RESULT OUTPUT_VARIABLE CHIAKI_VERIFY_OUTPUT
     ERROR_VARIABLE CHIAKI_VERIFY_ERROR)
 if(NOT CHIAKI_VERIFY_RESULT EQUAL 0)
