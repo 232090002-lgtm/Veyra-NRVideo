@@ -90,17 +90,22 @@ def verify_manifest(stage: Path, manifest_path: Path) -> None:
 
 
 def read_patch(path: Path) -> str:
-    """Read a patch, tolerating either line ending.
+    """Read a patch without translating its line endings.
 
     The chiaki sources use CRLF while a checkout may hand the patch files over
     as LF. git apply matches context lines byte for byte, so the patch text is
     normalised to the line endings of the tree it is applied to.
+
+    Path.read_text(newline=...) only exists from Python 3.13, and the runner
+    ships 3.12, so the file is opened directly.
     """
-    return path.read_text(encoding="utf-8", newline="")
+    with open(path, "r", encoding="utf-8", newline="") as handle:
+        return handle.read()
 
 
 def write_patch(path: Path, text: str) -> None:
-    path.write_text(text, encoding="utf-8", newline="")
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
 
 
 def verify_patches(stage: Path, clean: Path, patch_dir: Path) -> None:
