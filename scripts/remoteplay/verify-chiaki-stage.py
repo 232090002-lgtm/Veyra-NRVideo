@@ -89,6 +89,20 @@ def verify_manifest(stage: Path, manifest_path: Path) -> None:
     print(f"CHIAKI_MANIFEST_VERIFIED files={len(expected)} commit={manifest['chiaki']}")
 
 
+def read_patch(path: Path) -> str:
+    """Read a patch, tolerating either line ending.
+
+    The chiaki sources use CRLF while a checkout may hand the patch files over
+    as LF. git apply matches context lines byte for byte, so the patch text is
+    normalised to the line endings of the tree it is applied to.
+    """
+    return path.read_text(encoding="utf-8", newline="")
+
+
+def write_patch(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8", newline="")
+
+
 def verify_patches(stage: Path, clean: Path, patch_dir: Path) -> None:
     """The staged tree must be exactly the pristine tree plus the five patches."""
     for patch in PATCHES:
@@ -118,9 +132,11 @@ def verify_patches(stage: Path, clean: Path, patch_dir: Path) -> None:
         shutil.copytree(stage, work, symlinks=True, ignore=shutil.ignore_patterns(".git"))
         subprocess.run(["git", "init", "-q", "."], cwd=work, check=True, capture_output=True)
         for patch in PATCHES:
+            source = patch_dir / patch
+            normalised = work.parent / f"patch-{patch}"
+            write_patch(normalised, read_patch(source).replace("\r\n", "\n").replace("\n", "\r\n"))
             subprocess.run(
-                ["git", "apply", "--reverse", "--whitespace=nowarn",
-                 str(patch_dir / patch)],
+                ["git", "apply", "--reverse", "--whitespace=nowarn", str(normalised)],
                 cwd=work, check=True, capture_output=True,
             )
         if snapshot(work) != clean_snapshot:
@@ -128,8 +144,11 @@ def verify_patches(stage: Path, clean: Path, patch_dir: Path) -> None:
                 "The staged tree is not the pristine tree plus the reviewed patches"
             )
         for patch in PATCHES:
+            source = patch_dir / patch
+            normalised = work.parent / f"patch-{patch}"
+            write_patch(normalised, read_patch(source).replace("\r\n", "\n").replace("\n", "\r\n"))
             subprocess.run(
-                ["git", "apply", "--whitespace=nowarn", str(patch_dir / patch)],
+                ["git", "apply", "--whitespace=nowarn", str(normalised)],
                 cwd=work, check=True, capture_output=True,
             )
         if snapshot(work) != staged_snapshot:
