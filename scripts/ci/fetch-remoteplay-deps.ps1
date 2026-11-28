@@ -46,6 +46,13 @@ function Invoke-Checked([string]$Command, [string[]]$Arguments, [string]$Cwd) {
     finally { Pop-Location }
 }
 
+# The script changes the working directory while applying patches, so every
+# path it hands to git has to be absolute.
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+$WorkRoot = [IO.Path]::GetFullPath($WorkRoot)
+$StageRoot = [IO.Path]::GetFullPath($StageRoot)
+$ChiakiArchive = (Resolve-Path -LiteralPath $ChiakiArchive).Path
+
 New-Item -ItemType Directory -Force -Path $WorkRoot, $StageRoot | Out-Null
 
 # ------------------------------------------------------------- unpack asset
@@ -100,7 +107,7 @@ $patches = @(
     '0005-chiaki-udp-receive-buffer.patch'
 )
 foreach ($name in $patches) {
-    $patch = Join-Path $RepoRoot "scripts/remoteplay/patches/$name"
+    $patch = (Resolve-Path -LiteralPath (Join-Path $RepoRoot "scripts/remoteplay/patches/$name")).Path
     if (-not (Test-Path -LiteralPath $patch)) { throw "Missing patch: $patch" }
     # Reverse-apply on the clean tree to recover the pristine source.
     Invoke-Checked 'git' @('apply', '--reverse', '--whitespace=nowarn', $patch) $clean
@@ -113,7 +120,7 @@ foreach ($name in $patches) {
 # plus exactly the five reviewed patches.
 Invoke-Checked 'python' @(
     (Join-Path $RepoRoot 'scripts/remoteplay/verify-chiaki-stage.py'),
-    '--stage', $stage, '--clean', $clean, '--manifest', $manifest) (Get-Location).Path
+    '--stage', $stage, '--clean', $clean, '--manifest', $manifest) $RepoRoot
 
 Write-Host "Chiaki clean tree: $clean"
 Write-Host "Chiaki stage tree: $stage"
