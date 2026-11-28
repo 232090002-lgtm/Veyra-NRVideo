@@ -45,6 +45,11 @@ private:
     unsigned calibrationSamples_=0;bool calibrating_=false,haveGyro_=false,haveAccel_=false;
     HostTime calibrationStart_=0;uint64_t sensorStamp_=0;
     TriggerFilter triggerFilter_;
+    // Synthesized input: hold BACK -> PS pulse, and keyboard -> controller.
+    // HostTime is a 100 ns steady clock (same unit as now in poll()).
+    HostTime psHoldStart_=0,psPulseUntil_=0;
+    bool psHoldFired_=false,psKeyLatched_=false;
+    void applyKeyboard(ControllerState&,HostTime);
 
 
 };
