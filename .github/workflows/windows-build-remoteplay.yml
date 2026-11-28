@@ -241,6 +241,54 @@ jobs:
         run: |
           scripts/ci/fetch-remoteplay-deps.ps1 -RepoRoot . -WorkRoot C:\rp-src -StageRoot C:\rp-stage -ChiakiArchive C:\rp-source.zip
 
+      - name: Install the Python protobuf module for the nanopb generator
+        run: |
+          # chiaki generates takion.pb.c with nanopb_generator.py. That script
+          # imports the Google protobuf Python package and needs a protoc
+          # Python binding to produce nanopb_pb2. The vcpkg protobuf port ships
+          # only the C++ library and protoc.exe, so grpcio-tools is installed
+          # into the interpreter CMake uses for the build.
+          $python = (python -c "import sys; print(sys.executable)")
+          Write-Host "python: $python"
+          & $python -m pip install --disable-pip-version-check --no-warn-script-location "protobuf" "grpcio-tools"
+          if ($LASTEXITCODE -ne 0) { throw 'pip install protobuf grpcio-tools failed' }
+          & $python -c "import google.protobuf, grpc_tools; print('protobuf', google.protobuf.__version__)"
+          if ($LASTEXITCODE -ne 0) { throw 'the protobuf Python modules are still missing' }
+          # Prove the nanopb generator itself runs before the build reaches it.
+          # chiaki compiles the .proto with protoc and then feeds the descriptor
+          # to nanopb_generator.py, so the probe does the same two steps.
+          # Both protocs are tried: the one vcpkg installs, which chiaki's build
+          # uses, and the one that ships with the Python protobuf package, which
+          # is the version the generator itself was tested against.
+          $stage = 'C:\rp-stage\chiaki-stage'
+          $probe = 'C:\rp-pb-probe'
+          $tools = Get-Content -LiteralPath C:\rp-tools.txt -Encoding utf8
+          $protoc = $tools[1].Trim()
+          New-Item -ItemType Directory -Force -Path $probe | Out-Null
+          $worked = $false
+          foreach ($protocCommand in @($protoc, 'python -m grpc_tools.protoc')) {
+            $pb = Join-Path $probe 'takion.pb'
+            Remove-Item -LiteralPath $pb -ErrorAction SilentlyContinue
+            Write-Host "trying protoc: $protocCommand"
+            Push-Location $probe
+            try {
+              if ($protocCommand -eq 'python -m grpc_tools.protoc') {
+                & $python -m grpc_tools.protoc "-o$pb" "$stage\lib\protobuf\takion.proto" "-I$stage\lib\protobuf"
+              }
+              else {
+                & $protocCommand "-o$pb" "$stage\lib\protobuf\takion.proto" "-I$stage\lib\protobuf"
+              }
+              if ($LASTEXITCODE -ne 0) { continue }
+              & $python "$stage\third-party\nanopb\generator\nanopb_generator.py" $pb
+              if ($LASTEXITCODE -ne 0) { continue }
+              $worked = $true
+              break
+            }
+            finally { Pop-Location }
+          }
+          if (-not $worked) { throw 'the nanopb generator failed with both protoc variants' }
+          if (-not (Test-Path -LiteralPath "$probe\takion.pb.c")) { throw 'the nanopb generator produced no takion.pb.c' }
+          Write-Host 'nanopb generator verified: takion.pb.c and takion.pb.h were produced'
       - name: Check that the workflow really enables the Remote Play backend
         run: |
           python scripts/ci/check-remoteplay-workflow.py
@@ -260,7 +308,14 @@ jobs:
           & $pkgConfig --exists miniupnpc
           if ($LASTEXITCODE -ne 0) { throw 'pkg-config cannot find miniupnpc' }
           Write-Host 'pkg-config sees json-c and miniupnpc'
+          # CMake may pick a different interpreter than the one that received the
+          # protobuf module, and the nanopb generator runs with that interpreter.
+          $python = (python -c "import sys; print(sys.executable)")
+          & $python -c "import google.protobuf, sys; print('nanopb generator python:', sys.executable, google.protobuf.__version__)"
+          if ($LASTEXITCODE -ne 0) { throw 'the protobuf Python module is not importable' }
           cmake --preset x64-release -B C:\b `
+            "-DPython3_EXECUTABLE=$python" `
+            "-DPYTHON_EXECUTABLE=$python" `
             -DVEYRA_BUILD_QML_UI=ON `
             -DVEYRA_ENABLE_REMOTEPLAY=ON `
             "-DVEYRA_RP_CHIAKI_SOURCE_DIR=C:/rp-stage/chiaki-stage" `
