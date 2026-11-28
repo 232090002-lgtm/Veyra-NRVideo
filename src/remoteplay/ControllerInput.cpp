@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include "veyra/remoteplay/ControllerInput.h"
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_events.h>
@@ -11,6 +20,36 @@
 #include <cstring>
 #include "veyra/Log.h"
 namespace veyra::remoteplay {
+// 100 ns units. Hold threshold and the minimum width of a synthesized PS press.
+constexpr HostTime kHoldNs  = 10000000; // 1.0 s
+constexpr HostTime kPulseNs =  1500000; // 150 ms
+void ControllerInput::applyKeyboard(ControllerState& state,HostTime now){
+    // UU Remote / Moonlight deliver keys as ordinary Windows key messages.
+    // GetAsyncKeyState reads them without an SDL window (this module
+    // deliberately creates none). Only called while focused.
+#if defined(_WIN32)
+    auto down=[](int vk){return (GetAsyncKeyState(vk)&0x8000)!=0;};
+    constexpr std::int16_t full=32767;
+    if(down('A'))state.leftX=-full; if(down('D'))state.leftX=full;      // left stick
+    if(down('W'))state.leftY=-full; if(down('S'))state.leftY=full;
+    if(down(VK_LEFT))state.rightX=-full; if(down(VK_RIGHT))state.rightX=full; // right stick
+    if(down(VK_UP))state.rightY=-full; if(down(VK_DOWN))state.rightY=full;
+    if(down('H'))state.buttons|=ControllerState::Square;                // face
+    if(down('J'))state.buttons|=ControllerState::Circle;
+    if(down('K'))state.buttons|=ControllerState::Cross;
+    if(down('L'))state.buttons|=ControllerState::Triangle;
+    if(down('E'))state.buttons|=ControllerState::L1;                   // shoulders
+    if(down('U'))state.buttons|=ControllerState::R1;
+    if(down('Q'))state.l2=255;                                        // triggers
+    if(down('I'))state.r2=255;
+    if(down('B'))state.buttons|=ControllerState::Share;
+    // Stretch a quick tap to a full pulse so PS5 actually registers the PS key.
+    if(down('N')&&!psKeyLatched_){psKeyLatched_=true;psPulseUntil_=now+kPulseNs;}
+    if(!down('N'))psKeyLatched_=false;
+#endif
+    if(psPulseUntil_&&now<psPulseUntil_)state.buttons|=ControllerState::PS;
+    else psPulseUntil_=0;
+}
 bool ControllerInput::start(uint32_t preferredDevice){
     preferredDevice_=preferredDevice;
     if(initialized_)return true;
@@ -117,7 +156,14 @@ ControllerState ControllerInput::poll(bool focused){
             }
         }
     }
-    if(!focused||!gamepad_){touchQueue_.clear();touchState_={};touchIds_={-1,-1};haveGyro_=haveAccel_=false;triggerFilter_.reset();releaseEffects();return state;}
+    if(!focused){
+        touchQueue_.clear();touchState_={};touchIds_={-1,-1};haveGyro_=haveAccel_=false;
+        triggerFilter_.reset();releaseEffects();
+        psHoldStart_=psPulseUntil_=0;psHoldFired_=psKeyLatched_=false;
+        return state;
+    }
+    // No pad attached: keyboard-only mode still has to produce controller state.
+    if(!gamepad_){triggerFilter_.reset();releaseEffects();state.inputActive=true;applyKeyboard(state,now);return state;}
     state.inputActive=true;
     struct Button{SDL_GamepadButton input;ControllerState::Button output;};
     constexpr Button buttons[]={
@@ -130,6 +176,18 @@ ControllerState ControllerInput::poll(bool focused){
         {SDL_GAMEPAD_BUTTON_START,ControllerState::Options},{SDL_GAMEPAD_BUTTON_BACK,ControllerState::Share},
         {SDL_GAMEPAD_BUTTON_GUIDE,ControllerState::PS},{SDL_GAMEPAD_BUTTON_TOUCHPAD,ControllerState::Touchpad}};
     for(auto b:buttons)if(SDL_GetGamepadButton(gamepad_,b.input))state.buttons|=b.output;
+    // Hold BACK/Share to synthesize the PS button. The physical PS/Home key
+    // never reaches the PC: Android/TV OS consumes it as the system Home key
+    // and backgrounds the streaming app. BACK is a plain pad button and does
+    // arrive. Short taps stay Share.
+    {
+        const bool back=SDL_GetGamepadButton(gamepad_,SDL_GAMEPAD_BUTTON_BACK);
+        if(back){
+            if(!psHoldStart_)psHoldStart_=now;
+            if(!psHoldFired_&&now-psHoldStart_>=kHoldNs){psHoldFired_=true;psPulseUntil_=now+kPulseNs;}
+        }else{psHoldStart_=0;psHoldFired_=false;}
+        if(psHoldFired_)state.buttons&=~ControllerState::Share;
+    }
     state.leftX=SDL_GetGamepadAxis(gamepad_,SDL_GAMEPAD_AXIS_LEFTX);state.leftY=SDL_GetGamepadAxis(gamepad_,SDL_GAMEPAD_AXIS_LEFTY);
     state.rightX=SDL_GetGamepadAxis(gamepad_,SDL_GAMEPAD_AXIS_RIGHTX);state.rightY=SDL_GetGamepadAxis(gamepad_,SDL_GAMEPAD_AXIS_RIGHTY);
     state.l2=uint8_t(std::max(0,int(SDL_GetGamepadAxis(gamepad_,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)))*255/32767);
@@ -146,6 +204,7 @@ ControllerState ControllerInput::poll(bool focused){
         state.touches=touchState_;
     }
     if(gyro_&&accel_&&haveGyro_&&haveAccel_){state.motionValid=true;state.motionTimestampUs=sensorStamp_;state.accel=sensorAccel_;for(int i=0;i<3;++i)state.gyro[i]=sensorGyro_[i]-gyroBias_[i];}
+    applyKeyboard(state,now); // keyboard values win over pad; emits the PS pulse
     return state;
 }
 void ControllerInput::releaseEffects(){
